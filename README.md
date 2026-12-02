@@ -19,10 +19,19 @@
 
 - **重算次数**：每执行一层计一次。每个未留存层每批恰好重算一次，因此每批重算
   次数 = `5 − len(keep_layers)`；返回值为跨所有批次的累计值。
-- **重算暂存**：重算产生的临时激活只在当前段内存活，段末立即释放，但其字节数
-  计入峰值统计。
-- **字节峰值**：仅统计**激活与 dropout 掩码**两类张量（含输入、含重算暂存），
-  权重、偏置、梯度、优化器状态不计入；峰值取整个训练过程中的最大值，不回落。
+- **内存生命周期**：前向中未留存的激活用完即释放（未留存的 `z_l` 在 `a_l`
+  算出后立即注销，未留存的 `a_{l-1}` 在被第 `l` 层消费后释放）；反传按留存
+  边界分段，每段的重算暂存（`rc_z{l}` / `rc_a{l}`）在该段反传结束时由
+  `_SegmentScratch.close()` 注销 tracker 条目并清空引用，**段末立即释放、
+  绝不滞留到下一段**；指定留存的 `a_l` / `z_l` 在前向只分配登记一次，各段
+  直接引用 tracker 中的**同一数组**，不复制、不重复计数。
+- **字节峰值**：仅统计**激活与 dropout 掩码**两类张量（含该批输入 `a0`、
+  全部掩码与段内重算暂存），权重、偏置、梯度、优化器状态及 softmax 内部
+  临时量不计入。字节按**单批内实际同时存活**的集合逐事件累加，同一数组
+  （含输出层 `z5` 与 `a5` 这种同体异名）只计一次；每批取一个高水位
+  （`peak_bytes_per_batch`），`peak_activation_bytes` 取各批最大值，
+  全程不回落。`/train/compare` 的 `peak_bytes_saved` 即
+  `full.peak_activation_bytes − checkpoint.peak_activation_bytes`。
 - **随机序列**：权重初始化与所有 dropout 掩码共用一个
   `numpy.random.Generator`；掩码在每批首次前向时按层顺序一次性抽取，重算只
   复用已生成的掩码、**绝不重新抽样**，因此重算不会改变下一批使用的随机序列。
@@ -52,8 +61,9 @@ docker compose up --build
 | `learning_rate` | float | SGD 学习率，默认 0.01 |
 
 响应体：`losses`（逐步损失）、`final_weights`（各层 W/b）、
-`peak_activation_bytes`（激活与掩码合计字节峰值）、`recompute_count`（累计重算
-次数）、`layer_sizes`。
+`peak_activation_bytes`（各批峰值的最大值，激活与掩码合计字节）、
+`peak_bytes_per_batch`（每个批次各自的字节高水位，`max` 即上一字段）、
+`recompute_count`（累计重算次数）、`layer_sizes`。
 
 ### `POST /train/compare`
 
@@ -97,6 +107,15 @@ curl -s localhost:8000/train/compare -H 'Content-Type: application/json' -d '{
   ],
   "keep_layers": [2]
 }'
+# 多段重算对比：保留第 1、3 层，反传形成 (0,1]、(1,3]、(3,4] 三段
+curl -s localhost:8000/train/compare -H 'Content-Type: application/json' -d '{
+  "seed": 42,
+  "batches": [
+    {"x": [[0.1, -0.2], [0.3, 0.4]], "y": [0, 1]},
+    {"x": [[-0.5, 0.2], [0.7, -0.1]], "y": [1, 0]}
+  ],
+  "keep_layers": [1, 3]
+}'
 ```
 
 也可不经 HTTP 直接跑引擎对比：
@@ -106,23 +125,42 @@ python examples/run_demo.py --local
 python examples/run_demo.py            # 走 HTTP（需先启动服务）
 ```
 
+多段重算专题演示（遍历 `[]`、`[2]`、`[1,3]`、`[2,4]`、`[1..5]` 五组留存
+选择，打印分段重算层、逐批峰值、节省字节与按位一致性；批次行数故意不同以
+验证「取各批最大值」）：
+
+```bash
+python examples/demo_multisegment.py --local          # 直接调用引擎
+python examples/demo_multisegment.py                  # 走 HTTP /train/compare
+```
+
 ## 本地开发与自测
 
 ```bash
 pip install -r requirements.txt
-pytest                       # 21 个用例：数值一致性、重算计数、RNG、内存口径、API
+pytest                       # 56 个用例：数值一致性、重算计数、RNG、峰值公式、
+                             # weakref 真实存活审计、段末释放/同数组复用、API
 uvicorn app.main:app --reload
 ```
+
+其中 `tests/test_memory_lifetime.py` 含一个 weakref 审计：用弱引用跟踪每个
+登记过的激活数组，在每个分配/释放事件点统计进程内**真实同时存活**的激活
+字节，断言修复后跟踪器峰值与该真实峰值逐字节相等（旧实现多段配置下存在
+上一段暂存被局部字典滞留、账本低报的问题，该用例会失败）。
 
 ## 目录结构
 
 ```
 app/
   main.py      FastAPI 路由与请求/响应模型
-  model.py     网络前向/反传、full 与 checkpoint 两条训练路径
-  memory.py    激活与掩码的字节峰值跟踪器
+  model.py     网络前向/反传、full 与 checkpoint 两条训练路径（段级暂存生命周期）
+  memory.py    激活与掩码的字节峰值跟踪器（逐批高水位 + id 去重）
 examples/
-  run_demo.py  HTTP / 本地两种试跑方式
-tests/         引擎与 API 测试
+  run_demo.py            HTTP / 本地两种试跑方式
+  demo_multisegment.py   多段重算留存层选择对比演示（HTTP / --local）
+tests/
+  test_model.py             引擎数值、重算计数、RNG、既有峰值口径
+  test_api.py               API 端到端
+  test_memory_lifetime.py  峰值公式、真实存活审计、段释放与跨段同数组复用
 Dockerfile, docker-compose.yml, requirements.txt
 ```

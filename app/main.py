@@ -78,6 +78,7 @@ def _serialize(result: TrainResult) -> dict:
         "losses": result.losses,
         "final_weights": result.weights,
         "peak_activation_bytes": result.peak_bytes,
+        "peak_bytes_per_batch": result.peak_bytes_per_batch,
         "recompute_count": result.recompute_count,
         "layer_sizes": result.layer_sizes,
     }
